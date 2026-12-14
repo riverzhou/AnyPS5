@@ -3541,6 +3541,7 @@ std::map<std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, std::
 }
 
 bool sameSurface(const DepthTarget& a, const DepthTarget& b) {
+    if (a.samples == 1u && b.samples == 1u && (DepthLayerCount(a) > 1u || DepthLayerCount(b) > 1u) && (a.firstSlice != b.firstSlice || a.lastSlice != b.lastSlice)) return false;
     return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.samples == b.samples && (a.samples == 1u || (a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn && a.gcnSliceTiles == b.gcnSliceTiles && a.gcnDepthTileIndex == b.gcnDepthTileIndex && a.gcnStencilTileIndex == b.gcnStencilTileIndex && a.gcnDepthTileSplit == b.gcnDepthTileSplit && a.gcnStencilTileSplit == b.gcnStencilTileSplit));
 }
 
@@ -4559,6 +4560,10 @@ std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel) {
     return width * height * bytesPerTexel;
 }
 
+std::uint32_t DepthLayerCount(const DepthTarget& target) {
+    return target.lastSlice > target.firstSlice ? target.lastSlice - target.firstSlice + 1u : 1u;
+}
+
 std::uint64_t MultisampledDepthBytes_nid_no_patch(VkExtent2D extent, std::uint32_t bytesPerTexel, std::uint32_t samples) {
     Require(extent.width != 0u && extent.width <= 16384u && extent.height != 0u && extent.height <= 16384u, "invalid multisample depth extent");
     Require((bytesPerTexel == 1u || bytesPerTexel == 2u || bytesPerTexel == 4u) && (samples == 2u || samples == 4u || samples == 8u), "unsupported multisample depth footprint");
@@ -4822,6 +4827,7 @@ float HostDepthBiasConstant(const Context& context, VkFormat format, float const
 }
 
 VkImageView RepeatDepthSurfaceView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilWritten) {
+    if (DepthLayerCount(target) > 1u) return VK_NULL_HANDLE;
     if (target.depthPartiallyResident || target.stencilPartiallyResident) return VK_NULL_HANDLE;
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
@@ -4930,6 +4936,245 @@ void endSurfacesUnderReusedHtile(const Context& context, const DepthTarget& targ
         }
         retire(*candidate);
     }
+}
+
+}
+
+namespace {
+
+DepthTarget DepthSliceTarget(const DepthTarget& target, std::uint32_t slice) {
+    const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
+    const auto bytesPerTexel = d16 ? 2u : 4u;
+    const auto depthStride = target.samples == 1u ? DepthSliceBytes(target.extent, bytesPerTexel) : multisampledPlaneBytes(target, bytesPerTexel);
+    const auto stencilStride = target.samples == 1u ? DepthSliceBytes(target.extent, 1u) : multisampledPlaneBytes(target, 1u);
+    const auto metadataStride = HtileMetadataBytes(target.extent);
+    const auto offset = static_cast<std::uint64_t>(slice);
+    const auto limit = std::numeric_limits<std::uint64_t>::max();
+    Require(target.address <= limit - depthStride * offset, "a layered depth slice's depth range overflows");
+    Require(target.stencilAddress <= limit - stencilStride * offset, "a layered depth slice's stencil range overflows");
+    Require(target.htileAddress <= limit - metadataStride * offset, "a layered depth slice's HTILE range overflows");
+    auto result = target;
+    if (result.address != 0u) result.address += depthStride * offset;
+    if (result.stencilAddress != 0u) result.stencilAddress += stencilStride * offset;
+    if (result.htileAddress != 0u) result.htileAddress += metadataStride * offset;
+    result.firstSlice = target.firstSlice + slice;
+    result.lastSlice = result.firstSlice;
+    result.layers = 1u;
+    return result;
+}
+
+class LayeredDepthAttachment {
+public:
+    LayeredDepthAttachment(const Context& context, const DepthTarget& base, std::uint32_t layers) : context(context), base(base), extent(base.extent), layers(layers), hostFormat(HostDepthFormat(context, base.format)), stencil(base.stencilAddress != 0u) {
+        Require(base.samples == 1u, "a multisampled depth view that spans several slices is unsupported");
+        Require(!base.gcn, "layered depth rendering on PS4 (GCN) is not implemented");
+        Require(hostFormat == base.format, "a layered depth attachment whose device stores another depth format is not implemented");
+        Require(!base.depthPartiallyResident && !base.stencilPartiallyResident, "partially resident slices of a layered depth attachment are unsupported");
+        Require(!stencil || base.depthSwizzle == XorSwizzleMode(TextureTileMode::kZ64KBX), "a layered depth attachment whose stencil plane is stored in another swizzle is unsupported");
+        Require(layers > 1u && layers <= context.limits.maxImageArrayLayers, "a depth view spans more slices than the device holds in one image");
+        VkFormatProperties properties{};
+        context.formatProperties(context.physical, hostFormat, &properties);
+        Require((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0, "depth/stencil format " + std::to_string(hostFormat) + " cannot be a layered attachment on this device");
+        try {
+            VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            if (layers % 6u == 0u && extent.width == extent.height) info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            info.imageType = VK_IMAGE_TYPE_2D;
+            info.format = hostFormat;
+            info.extent = {extent.width, extent.height, 1};
+            info.mipLevels = 1;
+            info.arrayLayers = layers;
+            info.samples = VK_SAMPLE_COUNT_1_BIT;
+            info.tiling = VK_IMAGE_TILING_OPTIMAL;
+            info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage layered depth attachment");
+            VkMemoryRequirements requirements{};
+            context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
+            VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            allocation.allocationSize = requirements.size;
+            allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            memory = AllocateImageMemory(context, allocation, requirements.memoryTypeBits, "vkAllocateMemory layered depth attachment");
+            Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, 0), "vkBindImageMemory layered depth attachment");
+            VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            viewInfo.image = image;
+            viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            viewInfo.format = hostFormat;
+            viewInfo.subresourceRange = {attachmentAspects(), 0, 1, 0, layers};
+            Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView layered depth attachment");
+            auto* recorder = RecorderFor(context);
+            std::unique_ptr<CommandBatch> batch;
+            if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
+            const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Copy) : batch->Handle();
+            VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            toGeneral.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            toGeneral.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            toGeneral.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toGeneral.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toGeneral.image = image;
+            toGeneral.subresourceRange = {attachmentAspects(), 0, 1, 0, layers};
+            context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &toGeneral);
+            if (batch) batch->SubmitAndWait();
+            else Recorder::CountBarriers(Recorder::CommandClass::Copy, 1);
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    ~LayeredDepthAttachment() {
+        release();
+        surfacesReleased.fetch_add(1, std::memory_order_release);
+    }
+
+    LayeredDepthAttachment(const LayeredDepthAttachment&) = delete;
+    LayeredDepthAttachment& operator=(const LayeredDepthAttachment&) = delete;
+
+    VkImageView View() const { return view; }
+
+    void Load(const Context& drawContext, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten) {
+        Require(drawContext.device == context.device, "a layered depth attachment is loaded on another device");
+        RequireUniformHtile(target);
+        slices.clear();
+        slices.reserve(layers);
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            const auto slice = DepthSliceTarget(target, layer);
+            static_cast<void>(DepthSurfaceViewWithStencilWriteIntent(context, slice, depthWritten, stencilTested, stencilWritten));
+            DepthSurface* surface = nullptr;
+            {
+                std::lock_guard lock(surfacesMutex());
+                for (const auto& candidate : surfaces()) {
+                    if (candidate->active->load(std::memory_order_acquire) && candidate->context.device == context.device && sameSurface(candidate->target, slice)) {
+                        surface = candidate.get();
+                        break;
+                    }
+                }
+            }
+            Require(surface != nullptr, "a layer of a layered depth attachment has no depth surface");
+            slices.push_back({surface, layer});
+        }
+        auto* recorder = RecorderFor(context);
+        std::unique_ptr<CommandBatch> batch;
+        if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
+        const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Copy) : batch->Handle();
+        const std::uint32_t timing = recorder != nullptr ? recorder->BeginGpuTiming(Recorder::CommandClass::Copy) : 0u;
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recordCopies(commands, true);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        if (batch) batch->SubmitAndWait();
+        else {
+            Recorder::CountBarriers(Recorder::CommandClass::Copy, 2);
+            recorder->EndGpuTiming(timing, planeBytes() * layers);
+        }
+    }
+
+    void Store(const Context& drawContext, bool depthWritten, bool stencilWritten) {
+        if (slices.size() != layers) return;
+        Require(drawContext.device == context.device, "a layered depth attachment is stored on another device");
+        auto* recorder = RecorderFor(context);
+        std::unique_ptr<CommandBatch> batch;
+        if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
+        const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Copy) : batch->Handle();
+        const std::uint32_t timing = recorder != nullptr ? recorder->BeginGpuTiming(Recorder::CommandClass::Copy) : 0u;
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        recordCopies(commands, false);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        if (batch) batch->SubmitAndWait();
+        else {
+            Recorder::CountBarriers(Recorder::CommandClass::Copy, 2);
+            recorder->EndGpuTiming(timing, planeBytes() * layers);
+        }
+        for (const auto& slice : slices) {
+            auto* surface = slice.surface;
+            if (surface == nullptr || surface->retired || !surface->active->load(std::memory_order_acquire)) continue;
+            surface->written = ++depthWrites;
+            if (depthWritten && mirrorable(surface->target)) {
+                const auto surfaceBytes = surface->MirrorBytes();
+                surface->NoteDepthWork();
+                surface->MarkAllStale(surfaceBytes);
+                surface->NoteDrawn(NextRecordOrder());
+                noteStalePlane(surface->target.address, surface->target.address + surfaceBytes);
+            }
+            if (stencilWritten) surface->MarkStencilStale(true);
+        }
+    }
+
+    const Context context;
+    const DepthTarget base;
+    const VkExtent2D extent;
+    const std::uint32_t layers;
+    const VkFormat hostFormat;
+    const bool stencil;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    std::vector<LayeredSlice> slices;
+
+private:
+    VkImageAspectFlags attachmentAspects() const {
+        return VK_IMAGE_ASPECT_DEPTH_BIT | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    }
+
+    void recordCopies(VkCommandBuffer commands, bool toAttachment) {
+        const std::array<VkImageAspectFlagBits, 2> aspects{VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT};
+        const std::uint32_t aspectCount = stencil ? 2u : 1u;
+        for (const auto& slice : slices) {
+            const VkImage source = toAttachment ? slice.surface->image : image;
+            const VkImage destination = toAttachment ? image : slice.surface->image;
+            const std::uint32_t sourceLayer = toAttachment ? 0u : slice.layer;
+            const std::uint32_t destinationLayer = toAttachment ? slice.layer : 0u;
+            for (std::uint32_t index = 0; index < aspectCount; ++index) {
+                VkImageCopy copy{};
+                copy.srcSubresource = {aspects[index], 0, sourceLayer, 1};
+                copy.dstSubresource = {aspects[index], 0, destinationLayer, 1};
+                copy.extent = {extent.width, extent.height, 1};
+                context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, source, VK_IMAGE_LAYOUT_GENERAL, destination, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+            }
+        }
+    }
+
+    std::uint64_t planeBytes() const {
+        const bool d16 = base.format == VK_FORMAT_D16_UNORM || base.format == VK_FORMAT_D16_UNORM_S8_UINT;
+        return DepthSliceBytes(extent, d16 ? 2u : 4u);
+    }
+
+    void RequireUniformHtile(const DepthTarget& target) const {
+        if (target.htileAddress == 0u) return;
+        const auto metadata = HtileMetadataBytes(target.extent);
+        Require(metadata != 0u, "a layered depth attachment has HTILE metadata of no size");
+        Require(target.htileAddress <= std::numeric_limits<std::uint64_t>::max() - metadata * layers && resident(target.htileAddress, metadata * layers), "layered depth over HTILE metadata that is not committed is unsupported");
+        std::vector<std::uint32_t> words(static_cast<std::size_t>(metadata / 4u));
+        VkImageAspectFlags uniform = 0;
+        for (std::uint32_t layer = 0; layer < layers; ++layer) {
+            GuestMemory::Read(target.htileAddress + static_cast<std::uint64_t>(layer) * metadata, std::as_writable_bytes(std::span(words)), 4);
+            VkImageAspectFlags cleared = VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+            for (const auto word : words) cleared &= HtileFillClears(word, target.htileStencil);
+            if (layer == 0u) uniform = cleared;
+            else Require(cleared == uniform, "layered depth over HTILE slices that do not all prove the same cleared aspects is unsupported");
+        }
+    }
+
+    void release() noexcept {
+        slices.clear();
+        if (view != VK_NULL_HANDLE) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, view, nullptr);
+        view = VK_NULL_HANDLE;
+        if (image != VK_NULL_HANDLE) context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
+        image = VK_NULL_HANDLE;
+        if (memory != VK_NULL_HANDLE) MemoryAccounting::Free(context, memory);
+        memory = VK_NULL_HANDLE;
+    }
+};
+
+using LayeredAttachmentKey = std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, int, std::uint32_t, std::uint32_t>;
+
+std::map<LayeredAttachmentKey, std::unique_ptr<LayeredDepthAttachment>>& layeredAttachments() {
+    static auto* attachments = new std::map<LayeredAttachmentKey, std::unique_ptr<LayeredDepthAttachment>>();
+    return *attachments;
+}
+
+LayeredAttachmentKey layeredAttachmentKey(const Context& context, const DepthTarget& target) {
+    return {context.device, target.address, target.extent.width, target.extent.height, static_cast<int>(target.format), target.firstSlice, target.lastSlice};
 }
 
 }
@@ -5074,6 +5319,37 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     if (stencilWritten || created || stencilRebound) surface->MarkStencilStale(stencilWritten);
     drawnDepth = surface;
     return surface->view;
+}
+
+VkImageView DepthSurfaceLayeredView(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilTested, bool stencilWritten, std::optional<std::uint8_t> overwrittenStencil) {
+    const auto layers = DepthLayerCount(target);
+    Require(layers > 1u, "a layered depth attachment needs a depth view that spans several slices");
+    Require(target.samples == 1u, "a multisampled depth view that spans several slices is unsupported");
+    Require(!stencilTested || target.stencilAddress != 0u, "a stencil test on a layered depth attachment without a stencil plane is unsupported");
+    Require(!overwrittenStencil.has_value(), "an overwritten stencil on a layered depth attachment is unsupported");
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    LayeredDepthAttachment* attachment = nullptr;
+    {
+        std::lock_guard lock(surfacesMutex());
+        auto& entry = layeredAttachments()[layeredAttachmentKey(context, target)];
+        if (entry == nullptr) entry = std::make_unique<LayeredDepthAttachment>(context, target, layers);
+        attachment = entry.get();
+    }
+    attachment->Load(context, target, depthWritten, stencilTested, stencilWritten);
+    return attachment->View();
+}
+
+void StoreDepthSurfaceLayered(const Context& context, const DepthTarget& target, bool depthWritten, bool stencilWritten) {
+    if (DepthLayerCount(target) <= 1u) return;
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    LayeredDepthAttachment* attachment = nullptr;
+    {
+        std::lock_guard lock(surfacesMutex());
+        const auto found = layeredAttachments().find(layeredAttachmentKey(context, target));
+        if (found != layeredAttachments().end()) attachment = found->second.get();
+    }
+    if (attachment == nullptr) return;
+    attachment->Store(context, depthWritten, stencilWritten);
 }
 
 SampleOrderTarget DepthSurfaceOrderTarget(const Context& context, const DepthTarget& target) {
@@ -5709,6 +5985,7 @@ void ClearDepthSurfaces(VkDevice device) {
     std::erase_if(unstoredExpands(), [&](const auto& entry) { return entry.first.first == device; });
     std::erase_if(planeCopies(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
     std::erase_if(layeredStorages(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
+    std::erase_if(layeredAttachments(), [&](const auto& entry) { return std::get<0>(entry.first) == device; });
     {
         std::lock_guard passesLock(depthToStoragePassesMutex());
         std::erase_if(depthToStoragePasses(), [&](const auto& pass) { return pass->Device() == device; });

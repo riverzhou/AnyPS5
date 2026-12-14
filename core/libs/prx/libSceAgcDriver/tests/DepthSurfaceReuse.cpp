@@ -68,7 +68,9 @@ THandle newHandle() {
 
 VkFormat lastImageFormat = VK_FORMAT_UNDEFINED;
 std::vector<VkImage> createdImages;
+std::vector<std::uint32_t> createdImageLayers;
 std::vector<std::tuple<VkImage, VkImage, VkImageAspectFlags>> imageCopies;
+std::vector<std::uint32_t> imageCopyLayers;
 VkImage lastImage = VK_NULL_HANDLE;
 std::vector<VkImage> clearedImages;
 VkImageUsageFlags lastImageUsage = 0;
@@ -91,6 +93,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice, const VkImageCreateInfo* in
     lastImageUsage = info->usage;
     *image = newHandle<VkImage>();
     createdImages.push_back(*image);
+    createdImageLayers.push_back(info->arrayLayers);
     lastImage = *image;
     return VK_SUCCESS;
 }
@@ -188,7 +191,10 @@ VKAPI_ATTR void VKAPI_CALL cmdClearDepthStencilImage(VkCommandBuffer, VkImage im
     clearedImages.push_back(image);
 }
 VKAPI_ATTR void VKAPI_CALL cmdCopyImage(VkCommandBuffer, VkImage source, VkImageLayout, VkImage destination, VkImageLayout, std::uint32_t count, const VkImageCopy* regions) {
-    for (std::uint32_t i = 0; i < count; ++i) imageCopies.emplace_back(source, destination, regions[i].dstSubresource.aspectMask);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        imageCopies.emplace_back(source, destination, regions[i].dstSubresource.aspectMask);
+        imageCopyLayers.push_back(regions[i].dstSubresource.baseArrayLayer);
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL cmdCopyImageToBuffer(VkCommandBuffer, VkImage source, VkImageLayout, VkBuffer, std::uint32_t count, const VkBufferImageCopy* regions) {
@@ -1562,6 +1568,77 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     }
 }
 
+void TestLayeredDepthAttachment(Context context) {
+    constexpr std::uint64_t base = 0x34000000;
+    constexpr VkExtent2D extent{64, 64};
+    const DepthTarget slice{base, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    DepthSurfaceView(context, slice);
+    const auto sliceImage = lastImage;
+    auto layered = slice;
+    layered.firstSlice = 0;
+    layered.lastSlice = 5;
+    layered.layers = 6;
+    Require(DepthLayerCount(slice) == 1u && DepthLayerCount(layered) == 6u, "a depth view's layer count does not follow its slice range");
+    createdImages.clear();
+    createdImageLayers.clear();
+    imageCopies.clear();
+    imageCopyLayers.clear();
+    const auto view = DepthSurfaceLayeredView(context, layered, true, false, false);
+    Require(view != VK_NULL_HANDLE, "a six-slice depth view has no attachment view");
+    Require(createdImageLayers.size() == 6u && createdImageLayers.front() == 6u, "a six-slice depth view must create one six-layer attachment image and five missing slice images");
+    const auto attachmentImage = createdImages.front();
+    Require(attachmentImage != sliceImage, "a six-slice depth view must not resolve to slice 0's surface");
+    Require(imageCopies.size() == 6u, "loading a six-slice depth attachment must copy every layer");
+    for (std::uint32_t layer = 0; layer < 6u; ++layer) {
+        Require(imageCopyLayers[layer] == layer, "a layered depth attachment loaded a slice into another layer");
+        Require(std::get<1>(imageCopies[layer]) == attachmentImage, "a layered depth attachment loaded a slice into another image");
+    }
+    Require(std::get<0>(imageCopies[0]) == sliceImage, "layer 0 of a layered depth attachment did not load slice 0's surface");
+    for (std::uint32_t layer = 1; layer < 6u; ++layer) {
+        Require(std::get<0>(imageCopies[layer]) != sliceImage, "a layered depth attachment loaded a later layer from slice 0's surface");
+        for (std::uint32_t other = 0; other < layer; ++other) Require(std::get<0>(imageCopies[layer]) != std::get<0>(imageCopies[other]), "two layers of a layered depth attachment loaded the same surface");
+    }
+    imageCopies.clear();
+    imageCopyLayers.clear();
+    StoreDepthSurfaceLayered(context, layered, true, false);
+    Require(imageCopies.size() == 6u, "storing a six-slice depth attachment must copy every layer");
+    for (std::uint32_t layer = 0; layer < 6u; ++layer) {
+        Require(std::get<0>(imageCopies[layer]) == attachmentImage, "a layered depth attachment stored a layer from another image");
+        Require(std::get<1>(imageCopies[layer]) != attachmentImage && imageCopyLayers[layer] == 0u, "a layered depth attachment stored a layer into another image or layer");
+    }
+    createdImages.clear();
+    createdImageLayers.clear();
+    imageCopies.clear();
+    imageCopyLayers.clear();
+    Require(DepthSurfaceLayeredView(context, layered, true, false, false) == view, "loading the same layered depth target again created another attachment view");
+    Require(createdImages.empty() && createdImageLayers.empty(), "loading the same layered depth target again created another image");
+    Require(imageCopies.size() == 6u, "loading an existing layered depth target again must copy every layer");
+    imageCopies.clear();
+    StoreDepthSurfaceLayered(context, slice, true, false);
+    Require(imageCopies.empty(), "storing a single-slice depth target copied a layer");
+    {
+        auto stencilled = slice;
+        stencilled.stencilAddress = 0x34800000;
+        stencilled.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        stencilled.depthSwizzle = 24;
+        stencilled.firstSlice = 0;
+        stencilled.lastSlice = 2;
+        stencilled.layers = 3;
+        createdImages.clear();
+        createdImageLayers.clear();
+        imageCopies.clear();
+        imageCopyLayers.clear();
+        Require(DepthSurfaceLayeredView(context, stencilled, true, true, true) != VK_NULL_HANDLE, "a layered depth view with a stencil plane has no attachment view");
+        Require(createdImageLayers.size() == 4u && createdImageLayers.front() == 3u, "a three-slice depth and stencil view must create one three-layer attachment image and three slice images");
+        Require(imageCopies.size() == 6u, "loading a three-slice depth and stencil attachment must copy both aspects of every layer");
+        Require(std::ranges::count_if(imageCopies, [](const auto& copy) { return std::get<2>(copy) == VK_IMAGE_ASPECT_STENCIL_BIT; }) == 3, "loading a layered depth and stencil attachment did not copy the stencil aspect of every layer");
+        imageCopies.clear();
+        StoreDepthSurfaceLayered(context, stencilled, true, true);
+        Require(imageCopies.size() == 6u, "storing a three-slice depth and stencil attachment must copy both aspects of every layer");
+        Require(std::ranges::count_if(imageCopies, [](const auto& copy) { return std::get<2>(copy) == VK_IMAGE_ASPECT_STENCIL_BIT; }) == 3, "storing a layered depth and stencil attachment did not copy the stencil aspect of every layer");
+    }
+}
+
 void RunDepthSurfaceReuseTests() {
     std::vector<int> order(1024);
     for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int>(order.size() - i) / 2;
@@ -1609,6 +1686,7 @@ void RunDepthSurfaceReuseTests() {
     TestUnmappedStalePlaneFlush(context);
     TestReadOnlyStalePlaneFlush(context);
     TestPartiallyResidentPlanes(context);
+    TestLayeredDepthAttachment(context);
     constexpr std::uint64_t depth32 = 0x40000000;
     constexpr std::uint64_t depth16 = 0x50000000;
     constexpr std::uint64_t depthStencil = 0x60000000;

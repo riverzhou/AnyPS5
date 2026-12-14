@@ -4394,6 +4394,7 @@ bool matchAttachmentMemo(const Context& context, const State& state, InlineList<
     const auto& memo = attachmentMemo();
     const auto miss = [](AttachmentEvent why) { noteAttachments(why); return false; };
     if (!memo.valid || memo.device != context.device) return miss(AttachmentEvent::NoMemo);
+    if (state.depth && state.depth->layers > 1u) return miss(AttachmentEvent::Depth);
     const auto* recorder = Recorder::Active();
     if (recorder == nullptr || recorder->Id() != memo.recorder || !recorder->RenderPassOpen() || recorder->RenderPassGeneration() != memo.generation) return miss(AttachmentEvent::Pass);
     if (GuestMemory::CollectEpoch() != memo.epoch || GuestMemory::ProofSerial() != memo.proof || StorageTexture::PendingSerial() != memo.pending) return miss(AttachmentEvent::Serials);
@@ -5028,6 +5029,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (!repeatedColors && !prepared.attachmentsFromMemo) prepareColors();
     const auto prepareDepth = [&] {
         noteTargetMemo(TargetMemoEvent::DepthFallback);
+        if (state.depth->layers > 1u) return DepthSurfaceLayeredView(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
         return DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
     };
     auto depthView = memoServes ? repeatDepth(context, state, repeatedColors ? &targetProof : nullptr) : VkImageView{VK_NULL_HANDLE};
@@ -5477,6 +5479,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         record.spaceKeep = &prepared.spaceKeep;
         record.masked = prepared.masked.has_value() ? &*prepared.masked : nullptr;
         recordDraw(context, state, draw, shaders, inputs, record, outcome, timer, ownWaitedMs, prepared.trace);
+        if (state.depth && state.depth->layers > 1u) StoreDepthSurfaceLayered(context, *state.depth, state.depthWrite, writesStencilTarget(state));
         if (prepared.passAttachments) rememberAttachments(context, state, prepared);
         // The recipe for the caller's draw-cache entry (design_cpu_final M8, rule R3 for draws):
         // only a template the resource cache serves under this content key (reusable: no lease,
@@ -5769,6 +5772,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
         if (!stencilReferences.empty()) resources->CheckFaults();
         if (profile) ownWaitedMs += Recorder::ThreadWaitedMs() - ownBefore;
     }
+    if (state.depth && state.depth->layers > 1u) StoreDepthSurfaceLayered(context, *state.depth, state.depthWrite, writesStencilTarget(state));
     if (checkRecords) checkRecords();
     timer.phase(PhaseSync);
     APS5_LOG_CHARS_OUT_DEBUG("SubmitAndWait OK");
@@ -6133,7 +6137,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         }
         if (recipe.hasDepth) {
             timer.phase(PhaseSetup);
-            const auto depthView = DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
+            const auto depthView = state.depth->layers > 1u ? DepthSurfaceLayeredView(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state)) : DepthSurfaceViewWithStencilWriteIntent(context, *state.depth, state.depthWrite, state.stencilTest, writesStencilTarget(state), overwrittenStencil(state));
             timer.phase(PhaseReadTarget);
             if (recipe.targetViews.back() != depthView) return miss(DrawRecipeMiss::TargetGone);
         }
@@ -6214,6 +6218,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     record.pushStages = recipe.pushStages;
     record.depthLocations = passDepthLocations(context, state, *record.pipeline);
     recordDraw(context, state, draw, shaders, inputs, record, outcome, timer, ownWaitedMs, trace);
+    if (state.depth && state.depth->layers > 1u) StoreDepthSurfaceLayered(context, *state.depth, state.depthWrite, writesStencilTarget(state));
     if (passAttachments) rememberRecipeAttachments(context, state, recorder, targets.Span(), recipe.targetViews);
     if (profile) {
         result.recordUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - recordStart).count();

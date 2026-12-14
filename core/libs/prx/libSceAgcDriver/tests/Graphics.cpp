@@ -3222,6 +3222,50 @@ void DepthStencilTests() {
     Require(AgcDriver::Graphics::DecodeState(queue).color.dccAddress == volumeKeys, "a DCC 3D color target lost its keys");
 }
 
+void LayeredDepthStateTests() {
+    const auto layered = [] {
+        auto queue = makeState();
+        queue.context[0x1b3] = 2;
+        queue.context[0x1b4] = 2;
+        queue.context[0x31b] = 1u << 13u;
+        queue.context[0x207] = 1u << 18u;
+        queue.context[0x000] = 0;
+        queue.context[0x200] = 0x12;
+        queue.context[0x002] = 1u << 13u;
+        queue.context[0x007] = (1u << 16u) | 3u;
+        queue.context[0x00a] = 0;
+        queue.context[0x00b] = std::bit_cast<std::uint32_t>(1.0f);
+        queue.context[0x010] = 3;
+        queue.context[0x011] = 0;
+        queue.context[0x012] = 0x100;
+        return queue;
+    };
+    {
+        const auto state = AgcDriver::Graphics::DecodeState(layered());
+        Require(state.renderLayers == 2u && state.depth.has_value() && state.depth->layers == 2u, "a layered color draw with a depth view over the same slices did not decode");
+        Require(state.depth->firstSlice == 0u && state.depth->lastSlice == 1u, "the layered depth view's slice range was not decoded");
+    }
+    {
+        auto queue = layered();
+        queue.context[0x002] = 2u << 13u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "the depth view does not cover the draw's layers");
+    }
+    {
+        auto queue = layered();
+        queue.context[0x010] = 3u | (1u << 2u);
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "a multisampled depth view that spans several slices is unsupported");
+    }
+    {
+        auto queue = layered();
+        queue.context[0x011] = 1u;
+        queue.context[0x013] = 0x200u;
+        queue.context[0x015] = 0x200u;
+        queue.context[0x000] = 2u;
+        const auto state = AgcDriver::Graphics::DecodeState(queue);
+        Require(state.stencilTest && state.depth.has_value() && state.depth->stencilAddress != 0u && state.depth->layers == 2u, "a layered color draw whose depth view carries a stencil plane and a stencil test did not decode");
+    }
+}
+
 void VolumeColorMipTests() {
     alignas(256) static std::array<std::byte, (1u << 20u) + 65535u> memory{};
     const auto address = (reinterpret_cast<std::uintptr_t>(memory.data()) + 65535u) & ~std::uintptr_t{65535u};
@@ -17600,6 +17644,7 @@ int main(int argc, char** argv) {
         ReadOnlyDepthBoundsComparisonTests();
         UnusedViewportDepthTests();
         DepthStencilTests();
+        LayeredDepthStateTests();
         OneDimensionalColorTests();
         VolumeColorMipTests();
         htileDepthClearTests();

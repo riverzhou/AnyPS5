@@ -511,6 +511,9 @@ DepthTarget decodeDepthPlane(const Registers& cx) {
     depth.iterate256 = !gcn && (read(cx, 0x010) & (1u << 20u)) != 0;
     depth.firstSlice = view & 0x1fffu;
     depth.lastSlice = (view >> 13u) & 0x7ffu;
+    depth.layers = depth.lastSlice > depth.firstSlice ? depth.lastSlice + 1u - depth.firstSlice : 1u;
+    Require(depth.layers == 1u || depth.samples == 1u, "a multisampled depth view that spans several slices is unsupported");
+    Require(depth.layers == 1u || maxMip == 0u, "a depth view that spans several slices with mip levels is unsupported");
     depth.address = zFormat != 0 ? base(0x012, 0x01a) : 0;
     depth.stencilAddress = stencil ? base(0x013, 0x01b) : 0;
     if (depth.samples != 1u && !gcn) {
@@ -2051,7 +2054,9 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         result.renderLayers = result.color.layers;
         for (const auto& color : result.colors) Require(color.layers == result.renderLayers, "color targets with different layer counts are unsupported");
         if (result.renderLayers > 1) {
-            Require(!result.depth, "layered rendering with a depth target is unsupported");
+            if (result.depth) {
+                Require(result.depth->layers == result.renderLayers, "the depth view does not cover the draw's layers");
+            }
             result.layerExports = read(cx, 0x207) & (1u << 18u);
         }
         if (result.depth) result.renderExtent = {std::min(result.renderExtent.width, result.depth->extent.width), std::min(result.renderExtent.height, result.depth->extent.height)};
